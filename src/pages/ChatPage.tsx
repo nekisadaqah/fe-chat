@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import apiClient from '../api/client';
 import type { AuthSession } from '../auth/authService';
 import type { Conversation } from '../types/conversation';
@@ -21,14 +21,44 @@ export const ChatPage: React.FC<ChatPageProps> = ({ session, onLogout }) => {
   const [selectedConversation, setSelectedConversation] = useState<Conversation | null>(null);
   const [showDebug, setShowDebug] = useState(true);
 
+  // Guards restoration logic to the first fetchConversations call on mount only.
+  // Subsequent calls (e.g. triggered by real-time message events) must not
+  // attempt to restore the conversation again — it may have been intentionally
+  // changed by the user in the current session.
+  const initialFetchDoneRef = useRef(false);
+
   const { connectionState, onlineUsers, registerMessageListener } = useChatHub();
+
+  const LAST_CONVERSATION_KEY = 'chat_last_conversation_id';
 
   const fetchConversations = async () => {
     try {
       const response = await apiClient.get('/api/Conversations');
-      setConversations(response.data || []);
+      const convList: Conversation[] = response.data || [];
+      setConversations(convList);
+
+      // On the first fetch after mount (i.e. after login), attempt to restore
+      // the previously selected conversation so the user does not need to
+      // click it again. We only restore if:
+      //   1. This is the first fetch (initialFetchDoneRef not yet set).
+      //   2. A conversation ID was saved to sessionStorage before logout.
+      //   3. That conversation still exists in the fresh list.
+      // If any condition fails we silently fall back to the normal empty state.
+      if (!initialFetchDoneRef.current) {
+        initialFetchDoneRef.current = true;
+        const savedId = sessionStorage.getItem(LAST_CONVERSATION_KEY);
+        if (savedId) {
+          const match = convList.find((c) => c.id === savedId);
+          if (match) {
+            setSelectedConversation(match);
+          }
+        }
+      }
     } catch (err) {
       console.error('Failed to load conversations list', err);
+      if (!initialFetchDoneRef.current) {
+        initialFetchDoneRef.current = true; // mark done even on error
+      }
     }
   };
 
@@ -80,14 +110,24 @@ export const ChatPage: React.FC<ChatPageProps> = ({ session, onLogout }) => {
     });
   };
 
-  const handleConversationSelected = (conv: Conversation) => {
+  // Centralized conversation-selection handler.
+  // Saves the conversation ID to sessionStorage so that after a logout/re-login
+  // within the same browser tab the conversation can be automatically restored.
+  // Only the non-sensitive ID is persisted — not the full Conversation object.
+  const selectConversation = (conv: Conversation) => {
+    sessionStorage.setItem(LAST_CONVERSATION_KEY, conv.id);
     setSelectedConversation(conv);
-    // Add to conversations list if not present, otherwise select it
+  };
+
+  const handleConversationSelected = (conv: Conversation) => {
+    selectConversation(conv);
+    // Add to conversations list if not present (e.g. started via UserSearch)
     setConversations((prev) => {
       if (prev.some((c) => c.id === conv.id)) return prev;
       return [conv, ...prev];
     });
   };
+
 
   return (
     <div style={{
@@ -118,7 +158,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({ session, onLogout }) => {
         <ConversationList
           conversations={conversations}
           selectedConversation={selectedConversation}
-          onConversationSelected={setSelectedConversation}
+          onConversationSelected={selectConversation}
           onlineUsers={onlineUsers}
         />
       </div>
